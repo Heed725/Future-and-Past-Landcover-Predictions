@@ -7,19 +7,19 @@
 
 Enter the years of two observed land-cover GeoTIFFs and the year you want to estimate. **2000 and 2023** are the default input years. **1990 and 2027** are the default targets of the two command-line scripts.
 
-| Target relative to the input years | Tool behavior | Example with 2000 and 2023 inputs |
-| --- | --- | ---: |
-| Before the earlier year | Reconstructs a smaller built-up footprint from the earlier map | 1985 |
-| Between the two years | Interpolates the built-up pixel count and reconstructs the footprint | 2010 |
-| Exactly matches an input year | Returns the observed classes within the common valid footprint | 2023 |
-| After the later year | Simulates forward from the later map, one iteration per year | 2050 |
+| QGIS mode | Target relative to the input years | Tool behavior | Example with 2000 and 2023 inputs |
+| --- | --- | --- | ---: |
+| Past Prediction | Before the earlier year | Reconstructs a smaller built-up footprint from the earlier map | 1985 |
+| Past Prediction | Between the two years | Interpolates the built-up pixel count and reconstructs the footprint | 2010 |
+| Past Prediction | Exactly matches an input year | Returns the observed classes within the common valid footprint | 2023 |
+| Future Prediction | After the later year | Simulates forward from the later map, one iteration per year | 2050 |
 
 ## Run in QGIS
 
 1. Download or clone this repository. Keep [QGIS_Landcover_Predictions.py](QGIS_Landcover_Predictions.py), [Past_Prediction_1990.py](Past_Prediction_1990.py), and [Future_Prediction_2027.py](Future_Prediction_2027.py) together.
 2. Under **Settings → Options → Processing → Scripts → Scripts folder(s)**, add their folder, or copy all three files into your existing scripts folder. Reopen QGIS to refresh the Toolbox.
 3. Open **Processing → Toolbox** and search for **Land-cover prediction (any year)**.
-4. Select the earlier and later rasters. Enter the **Earlier raster year**, **Later raster year**, and **Target year**. The tool chooses the method based on those years.
+4. Choose **Past Prediction** or **Future Prediction** from the **Prediction mode** dropdown. Select the earlier and later rasters, enter the year for each raster, and set the **Target year**. Past Prediction accepts a target on or before the later raster year. Future Prediction requires a target after it.
 5. Choose a GeoTIFF output, such as `Predicted_Landcover_2050.tif`, and click **Run**. The Processing log reports the built-up pixel count for both inputs and the target year.
 
 The QGIS and standalone tools use GDAL, NumPy, and SciPy. On Windows, the QGIS/OSGeo4W Shell is one way to access the QGIS Python environment.

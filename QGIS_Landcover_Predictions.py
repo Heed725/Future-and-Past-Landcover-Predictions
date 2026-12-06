@@ -6,6 +6,7 @@ from pathlib import Path
 from qgis.core import (
     QgsProcessingAlgorithm,
     QgsProcessingException,
+    QgsProcessingParameterEnum,
     QgsProcessingParameterNumber,
     QgsProcessingParameterRasterDestination,
     QgsProcessingParameterRasterLayer,
@@ -37,9 +38,9 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
 
     def shortHelpString(self):
         return (
-            "Enter the observation year for each aligned land-cover raster and the target year. "
-            "The tool reconstructs years before the first map, interpolates between the two maps, "
-            "or projects forward after the second map. Selecting an input year returns its observed "
+            "Select Past Prediction for a target on or before the later input year. This mode "
+            "reconstructs years before the first map and interpolates between the two maps. Select "
+            "Future Prediction for a target after the later input year. Selecting an input year returns its observed "
             "classes on the common valid footprint. Use class codes 1 (water), 2 (vegetation), "
             "3 (bare land), 4 (built-up) and 0 or the raster mask for NoData. Save as a GeoTIFF."
         )
@@ -48,6 +49,10 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
         return LandcoverPredictions()
 
     def initAlgorithm(self, config=None):
+        self.addParameter(QgsProcessingParameterEnum(
+            "MODE", "Prediction mode",
+            options=["Past Prediction", "Future Prediction"], defaultValue=0,
+        ))
         self.addParameter(QgsProcessingParameterRasterLayer("LC2000", "Earlier land-cover raster"))
         self.addParameter(QgsProcessingParameterRasterLayer("LC2023", "Later land-cover raster"))
         for key, label, default in (
@@ -73,9 +78,22 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
             earlier_year = self.parameterAsInt(parameters, "EARLIER_YEAR", context)
             later_year = self.parameterAsInt(parameters, "LATER_YEAR", context)
             target_year = self.parameterAsInt(parameters, "TARGET_YEAR", context)
-            if "TARGET_YEAR" not in parameters and parameters.get("MODE") == 1:
-                target_year = 2027  # Support calls using the original future-mode parameter.
+            if "MODE" in parameters:
+                is_future = self.parameterAsEnum(parameters, "MODE", context) == 1
+            else:
+                # Preserve scripted calls that choose a direction through the target year.
+                is_future = target_year > later_year
+            if "TARGET_YEAR" not in parameters and is_future:
+                target_year = 2027  # Preserve the original future-mode default for scripted calls.
             past.validate_years(earlier_year, later_year, target_year)
+            if is_future and target_year <= later_year:
+                raise QgsProcessingException(
+                    f"Future Prediction requires a target year after {later_year}."
+                )
+            if not is_future and target_year > later_year:
+                raise QgsProcessingException(
+                    f"Past Prediction requires a target year of {later_year} or earlier."
+                )
 
             earlier_layer = self.parameterAsRasterLayer(parameters, "LC2000", context)
             later_layer = self.parameterAsRasterLayer(parameters, "LC2023", context)
@@ -99,7 +117,7 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
                 return {}
 
             observed = target_year in (earlier_year, later_year)
-            if target_year <= later_year:
+            if not is_future:
                 prediction = past.historical_prediction(
                     earlier, later, earlier_year, later_year, target_year, retention,
                 )
