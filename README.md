@@ -38,23 +38,6 @@ Use two single-band classified GeoTIFFs with the same CRS, extent, pixel size, a
 
 The tools respect the declared NoData masks, use pixels valid in both inputs, and export a georeferenced GeoTIFF with NoData set to 0. Each output records the target year in its metadata.
 
-## Assess prediction accuracy in QGIS
-
-1. Select an **Independent reference land-cover raster for the target year**. Use an observed classification that was held out of model fitting, with the same four class codes, CRS, extent, and pixel grid as the model inputs.
-2. Optionally choose an **Accuracy assessment CSV** destination. Run the prediction. The Processing log shows the same metrics and confusion matrix as the CSV.
-3. Read the matrix with **reference classes in rows** and **predicted classes in columns**. Diagonal cells count agreements. The tool evaluates the pixels where both maps have a valid class.
-
-| Metric | Interpretation |
-| --- | --- |
-| Overall accuracy | Correct pixel pairs divided by all valid pixel pairs. |
-| Cohen’s kappa | Agreement adjusted for the agreement expected from the two maps’ class proportions. The report shows N/A if the coefficient is undefined. |
-| Producer’s accuracy | For each reference class, the share correctly captured by the prediction. |
-| User’s accuracy | For each predicted class, the share confirmed by the reference. |
-
-**Acceptance criterion for this project** is overall accuracy **above 80%**. Exactly 80% is at the threshold and does not pass. Check both class-specific accuracies for **Built-up**, since abundant classes can dominate the overall score. The reported results describe pixel agreement over the valid overlap. Probability-based validation with independent reference samples and confidence intervals is appropriate when estimating map accuracy for an entire study area. See [Olofsson et al. (2014)](https://doi.org/10.1016/j.rse.2014.02.015).
-
-For a past estimate, use historical reference data from the target year. For a future projection, test the method by forecasting an already observed year held out from fitting. For example, fit on 2017 and 2020 and predict 2023, then compare against the independent 2023 raster. Report the agreement for that test year.
-
 ## Run from the command line
 
 The filenames retain their original example years. Use `--earlier-year`, `--later-year`, and `--target-year` to choose other years. The default output name includes the target year.
