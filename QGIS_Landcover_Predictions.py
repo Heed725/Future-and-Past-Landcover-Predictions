@@ -6,7 +6,6 @@ from pathlib import Path
 from qgis.core import (
     QgsProcessingAlgorithm,
     QgsProcessingException,
-    QgsProcessingParameterEnum,
     QgsProcessingParameterNumber,
     QgsProcessingParameterRasterDestination,
     QgsProcessingParameterRasterLayer,
@@ -28,7 +27,7 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
         return "landcoverpredictions"
 
     def displayName(self):
-        return "Land-cover prediction (1990 or 2027)"
+        return "Land-cover prediction (any year)"
 
     def group(self):
         return "Land-cover modelling"
@@ -38,25 +37,30 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
 
     def shortHelpString(self):
         return (
-            "Choose Past Prediction to estimate 1990 from the 2000 map with less built-up area, "
-            "or Future Prediction to simulate a 2027 scenario from the 2023 map. Both use "
-            "the aligned 2000 and 2023 land-cover GeoTIFFs. Use class codes 1 (water), "
-            "2 (vegetation), 3 (bare land), 4 (built-up) and 0 or the raster mask for NoData. "
-            "The output covers pixels valid in both inputs. Save it as a GeoTIFF (.tif)."
+            "Enter the observation year for each aligned land-cover raster and the target year. "
+            "The tool reconstructs years before the first map, interpolates between the two maps, "
+            "or projects forward after the second map. Selecting an input year returns its observed "
+            "classes on the common valid footprint. Use class codes 1 (water), 2 (vegetation), "
+            "3 (bare land), 4 (built-up) and 0 or the raster mask for NoData. Save as a GeoTIFF."
         )
 
     def createInstance(self):
         return LandcoverPredictions()
 
     def initAlgorithm(self, config=None):
-        self.addParameter(QgsProcessingParameterRasterLayer("LC2000", "Land cover (2000)"))
-        self.addParameter(QgsProcessingParameterRasterLayer("LC2023", "Land cover (2023)"))
-        self.addParameter(QgsProcessingParameterEnum(
-            "MODE", "Prediction",
-            options=["Past Prediction (1990)", "Future Prediction (2027)"], defaultValue=0,
-        ))
+        self.addParameter(QgsProcessingParameterRasterLayer("LC2000", "Earlier land-cover raster"))
+        self.addParameter(QgsProcessingParameterRasterLayer("LC2023", "Later land-cover raster"))
+        for key, label, default in (
+            ("EARLIER_YEAR", "Earlier raster year", 2000),
+            ("LATER_YEAR", "Later raster year", 2023),
+            ("TARGET_YEAR", "Target year", 1990),
+        ):
+            self.addParameter(QgsProcessingParameterNumber(
+                key, label, type=QgsProcessingParameterNumber.Integer,
+                defaultValue=default, minValue=1, maxValue=9999,
+            ))
         self.addParameter(QgsProcessingParameterNumber(
-            "RETENTION", "1990 only: percentage of 2000 built-up to retain (blank uses observed trend)",
+            "RETENTION", "Before the earlier year only: built-up percentage to retain",
             type=QgsProcessingParameterNumber.Double, optional=True, minValue=0, maxValue=100,
         ))
         output = QgsProcessingParameterRasterDestination("OUTPUT", "Predicted land-cover GeoTIFF")
@@ -65,73 +69,63 @@ class LandcoverPredictions(QgsProcessingAlgorithm):
 
     def processAlgorithm(self, parameters, context, feedback):
         try:
-            import numpy as np
-            from osgeo import gdal
-
             past = load_model("Past_Prediction_1990.py")
-            layer_2000 = self.parameterAsRasterLayer(parameters, "LC2000", context)
-            layer_2023 = self.parameterAsRasterLayer(parameters, "LC2023", context)
+            earlier_year = self.parameterAsInt(parameters, "EARLIER_YEAR", context)
+            later_year = self.parameterAsInt(parameters, "LATER_YEAR", context)
+            target_year = self.parameterAsInt(parameters, "TARGET_YEAR", context)
+            if "TARGET_YEAR" not in parameters and parameters.get("MODE") == 1:
+                target_year = 2027  # Support calls using the original future-mode parameter.
+            past.validate_years(earlier_year, later_year, target_year)
+
+            earlier_layer = self.parameterAsRasterLayer(parameters, "LC2000", context)
+            later_layer = self.parameterAsRasterLayer(parameters, "LC2023", context)
             output = self.parameterAsOutputLayer(parameters, "OUTPUT", context)
             if not output or Path(output).suffix.lower() not in {".tif", ".tiff"}:
                 raise QgsProcessingException("Choose a GeoTIFF output ending in .tif or .tiff.")
-            if not layer_2000 or not layer_2023:
-                raise QgsProcessingException("Select the 2000 and 2023 land-cover rasters.")
-            paths = [layer.source() for layer in (layer_2000, layer_2023)]
+            if not earlier_layer or not later_layer:
+                raise QgsProcessingException("Select the earlier and later land-cover rasters.")
+            paths = [layer.source() for layer in (earlier_layer, later_layer)]
             if Path(output).resolve() in (Path(path).resolve() for path in paths):
                 raise QgsProcessingException("Choose an output path different from both inputs.")
-            base = gdal.Open(paths[0])
-            later = gdal.Open(paths[1])
-            if base is None or later is None:
-                raise QgsProcessingException("GDAL could not open both inputs. Select local GeoTIFF files.")
-            past.check_grid(base, later)
-            base_classes, valid_base = past.read_classes(base)
-            later_classes, valid_later = past.read_classes(later)
-            valid = valid_base & valid_later
-            if not valid.any():
-                raise QgsProcessingException("The rasters have no valid pixels in common.")
 
-            count_2000 = np.count_nonzero(valid & (base_classes == past.BUILT_UP))
-            count_2023 = np.count_nonzero(valid & (later_classes == past.BUILT_UP))
+            retention = None
+            if self.parameterAsString(parameters, "RETENTION", context).strip():
+                retention = self.parameterAsDouble(parameters, "RETENTION", context)
+                if target_year >= earlier_year:
+                    raise QgsProcessingException("Retention applies only before the earlier input year.")
+            template, earlier, later = past.read_aligned_pair(*paths)
             feedback.setProgress(20)
             if feedback.isCanceled():
                 return {}
 
-            mode = self.parameterAsEnum(parameters, "MODE", context)
-            if mode == 0:
-                year = past.YEAR_TARGET
-                retention = None
-                if self.parameterAsString(parameters, "RETENTION", context).strip():
-                    retention = self.parameterAsDouble(parameters, "RETENTION", context)
-                    if not 0 <= retention < 100:
-                        raise QgsProcessingException("Retention must be at least 0% and less than 100%.")
-                target = past.target_pixel_count(count_2000, count_2023, retention)
-                prediction = past.reconstruct(base_classes, valid, target)
-                method = "Compact built-up footprint reconstruction"
-                template = base
-            else:
-                year = 2027
-                future = load_model("Future_Prediction_2027.py")
-                land_cover = future.LandCover.from_arrays(
-                    np.where(valid, base_classes, 0), np.where(valid, later_classes, 0),
+            observed = target_year in (earlier_year, later_year)
+            if target_year <= later_year:
+                prediction = past.historical_prediction(
+                    earlier, later, earlier_year, later_year, target_year, retention,
                 )
-                model = future.CellularAutomata(land_cover, rng=np.random.RandomState(42))
+                method = "Input observation on common raster footprint" if observed else past.PAST_METHOD
+            else:
+                future = load_model("Future_Prediction_2027.py")
 
                 def report_step(step, total):
                     if feedback.isCanceled():
                         raise QgsProcessingException("Prediction canceled.")
                     feedback.setProgress(20 + 70 * step / total)
 
-                prediction = model.forecast(year - past.YEAR_LATER, on_step=report_step)
-                method = "Cellular automaton built-up scenario"
-                template = later
+                prediction = future.future_prediction(
+                    earlier, later, earlier_year, later_year, target_year, on_step=report_step,
+                )
+                method = future.FUTURE_METHOD
 
             if feedback.isCanceled():
                 return {}
-            past.write_geotiff(output, template, prediction, year, method)
-            feedback.pushInfo(f"2000 observed built-up pixels: {count_2000:,}")
-            feedback.pushInfo(f"2023 observed built-up pixels: {count_2023:,}")
-            feedback.pushInfo(f"{year} estimated built-up pixels: "
-                              f"{np.count_nonzero(prediction == past.BUILT_UP):,}")
+            past.write_geotiff(output, template, prediction, target_year, method)
+            for label, values in (
+                (f"{earlier_year} observed", earlier),
+                (f"{later_year} observed", later),
+                (f"{target_year} {'observed' if observed else 'estimated'}", prediction),
+            ):
+                feedback.pushInfo(f"{label} built-up pixels: {past.count_built_up(values):,}")
             feedback.setProgress(100)
             return {"OUTPUT": output}
         except (ImportError, OSError, RuntimeError, ValueError) as error:

@@ -1,15 +1,32 @@
 # Future and Past Land-cover Predictions
 
-Both models use observed land-cover GeoTIFFs from **2000** and **2023**.
+[![QGIS Processing](https://img.shields.io/badge/QGIS-Processing-589632?style=for-the-badge&logo=qgis&logoColor=white)](https://qgis.org/)
+[![QGIS Documentation](https://img.shields.io/badge/QGIS-Toolbox%20Guide-3D8C40?style=for-the-badge&logo=qgis&logoColor=white)](https://docs.qgis.org/3.44/en/docs/user_manual/processing/scripts.html)
+[![Python](https://img.shields.io/badge/Python-3-3776AB?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![GDAL](https://img.shields.io/badge/GDAL-GeoTIFF-5CAE58?style=for-the-badge&logo=gdal&logoColor=white)](https://gdal.org/)
 
-| Model | Predicted year | Starting map | What it estimates |
-| --- | ---: | ---: | --- |
-| [Past Prediction](Past_Prediction_1990.py) | **1990** | 2000 | Reconstructs an earlier footprint with fewer built-up pixels than the 2000 map. |
-| [Future Prediction](Future_Prediction_2027.py) | **2027** | 2023 | Simulates four years of land-cover change using a cellular automaton. |
+Enter the years of two observed land-cover GeoTIFFs and the year you want to estimate. **2000 and 2023** are the default input years. **1990 and 2027** are the default targets of the two command-line scripts.
+
+| Target relative to the input years | Tool behavior | Example with 2000 and 2023 inputs |
+| --- | --- | ---: |
+| Before the earlier year | Reconstructs a smaller built-up footprint from the earlier map | 1985 |
+| Between the two years | Interpolates the built-up pixel count and reconstructs the footprint | 2010 |
+| Exactly matches an input year | Returns the observed classes within the common valid footprint | 2023 |
+| After the later year | Simulates forward from the later map, one iteration per year | 2050 |
+
+## Run in QGIS
+
+1. Download or clone this repository. Keep [QGIS_Landcover_Predictions.py](QGIS_Landcover_Predictions.py), [Past_Prediction_1990.py](Past_Prediction_1990.py), and [Future_Prediction_2027.py](Future_Prediction_2027.py) together.
+2. Under **Settings → Options → Processing → Scripts → Scripts folder(s)**, add their folder, or copy all three files into your existing scripts folder. Reopen QGIS to refresh the Toolbox.
+3. Open **Processing → Toolbox** and search for **Land-cover prediction (any year)**.
+4. Select the earlier and later rasters. Enter the **Earlier raster year**, **Later raster year**, and **Target year**. The tool chooses the method based on those years.
+5. Choose a GeoTIFF output, such as `Predicted_Landcover_2050.tif`, and click **Run**. The Processing log reports the built-up pixel count for both inputs and the target year.
+
+The QGIS and standalone tools use GDAL, NumPy, and SciPy. On Windows, the QGIS/OSGeo4W Shell is one way to access the QGIS Python environment.
 
 ## Prepare the inputs
 
-Use two single-band classified GeoTIFFs with the same CRS, extent, pixel size, and grid alignment. If necessary, align the rasters in QGIS using **nearest-neighbor** resampling to preserve the class codes.
+Use two single-band classified GeoTIFFs with the same CRS, extent, pixel size, and grid alignment. If the grids differ, align them in QGIS with **nearest-neighbor** resampling to preserve class codes.
 
 | Pixel value | Class |
 | ---: | --- |
@@ -19,45 +36,30 @@ Use two single-band classified GeoTIFFs with the same CRS, extent, pixel size, a
 | 3 | Bare land |
 | 4 | Built-up |
 
-The QGIS tool uses only pixels valid in both inputs. It also respects the input rasters' declared NoData masks and writes a georeferenced GeoTIFF with NoData set to 0.
+The tools respect the declared NoData masks, use pixels valid in both inputs, and export a georeferenced GeoTIFF with NoData set to 0. Each output records the target year in its metadata.
 
-## Run in QGIS
+## Run from the command line
 
-1. Download or clone this repository. Keep these three Python files together in one folder:
-   - `QGIS_Landcover_Predictions.py`
-   - `Past_Prediction_1990.py`
-   - `Future_Prediction_2027.py`
-2. In QGIS, open **Settings → Options → Processing → Scripts → Scripts folder(s)**. Add the folder containing the three files, or copy all three files to the existing scripts folder. Reopen QGIS to refresh the Toolbox.
-3. Open **Processing → Toolbox** and search for **Land-cover prediction (1990 or 2027)**.
-4. Select the 2000 and 2023 rasters, choose **Past Prediction (1990)** or **Future Prediction (2027)**, and select a GeoTIFF output. Use `Predicted_Landcover_1990.tif` or `Predicted_Landcover_2027.tif` to make the year clear.
-5. Click **Run**. The Processing log shows the 2000, 2023, and predicted built-up pixel counts.
+The filenames retain their original example years. Use `--earlier-year`, `--later-year`, and `--target-year` to choose other years. The default output name includes the target year.
 
-The QGIS tool uses the GDAL bindings, NumPy, and SciPy in QGIS's Python environment. The standalone future script also uses Rasterio.
-
-[QGIS Processing script documentation](https://docs.qgis.org/3.44/en/docs/user_manual/processing/scripts.html)
-
-## How the estimates work
-
-### Past Prediction — 1990
-
-The model projects the 2000–2023 compound built-up growth rate backward ten years. It retains denser parts of the 2000 built-up footprint first, and fills removed pixels with the nearest vegetation or bare-land class from the 2000 raster. If the two supplied maps show zero or negative net growth, enter **1990 only: percentage of 2000 built-up to retain** to run an explicit scenario. For example, **70** targets approximately 70% of the 2000 built-up pixel count in 1990.
-
-### Future Prediction — 2027
-
-The model starts from the observed 2023 map and uses the 2000–2023 class transitions and nearby built-up pixels to guide changes over four iterations. The QGIS tool estimates the transition matrix and projects directly. The standalone script also runs a historical replay before the forecast, which uses a different part of the seeded random sequence.
-
-The current future model applies probabilities measured over the full 2000–2023 interval at every step. Treat the 2027 result as a scenario because those probabilities have yet to be calibrated to an annual time scale. The 1990 result is also a modeled reconstruction. Use independently mapped land cover to assess either estimate.
-
-## Run the standalone scripts
-
-**Past Prediction (1990).** Run from the QGIS/OSGeo4W Shell or a Python environment with GDAL, NumPy, and SciPy.
+**Historical reconstruction to 1985**
 
 ```powershell
-python Past_Prediction_1990.py "C:/Landcover_2000.tif" "C:/Landcover_2023.tif" --output "Predicted_Landcover_1990.tif"
+python Past_Prediction_1990.py "C:/Landcover_2000.tif" "C:/Landcover_2023.tif" --earlier-year 2000 --later-year 2023 --target-year 1985
 ```
 
-**Future Prediction (2027).** Install NumPy, SciPy, and Rasterio in your Python environment. Set `input_2000_path`, `input_2023_path`, and `output_2027_path` at the bottom of the script, then run:
+**Projection to 2050 with different input years**
 
 ```powershell
-python Future_Prediction_2027.py
+python Future_Prediction_2027.py "C:/Landcover_2010.tif" "C:/Landcover_2025.tif" --earlier-year 2010 --later-year 2025 --target-year 2050
 ```
+
+Use the historical script for input years and years between them. Use the future script for targets after the later input year.
+
+## How the models work
+
+- **Before the earlier map.** The historical model extrapolates the observed compound built-up growth rate backward. It keeps denser built-up pixels first and reassigns removed pixels to the nearest vegetation or bare-land class on the earlier map. If the earlier map contains built-up pixels but the observed total stayed the same or decreased, enter a retention percentage in QGIS or use `--retain-percent 70` to retain about 70% of the earlier footprint. An earlier map with zero built-up pixels produces a zero-built-up historical estimate.
+- **Between the input maps.** The model interpolates the built-up count linearly, uses the map with the larger built-up footprint as the spatial template, and prioritizes built-up pixels present in both maps.
+- **After the later map.** The future model converts the observed probability of leaving each class to an approximate annual rate over the selected observation interval. It uses the observed destination shares and nearby built-up pixels to guide expansion. It preserves water and NoData and allows modeled loss of built-up pixels.
+
+The outputs are modeled land-cover estimates. Longer extrapolations rely more heavily on the growth and spatial assumptions. Compare estimates with independent historical or later land-cover maps where available.

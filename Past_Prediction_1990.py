@@ -1,14 +1,4 @@
-"""Estimate a 1990 land-cover raster from aligned 2000 and 2023 GeoTIFFs.
-
-Run using Python with GDAL, NumPy and SciPy. On Windows with QGIS installed,
-use the QGIS/OSGeo4W Shell and run:
-
-    python Past_Prediction_1990.py "C:/Landcover_2000.tif" "C:/Landcover_2023.tif"
-
-Classes: 1 Water, 2 Vegetation, 3 Bare land, 4 Built-up, 0 NoData.
-The reconstruction assumes the 1990 built-up footprint is a subset of
-the 2000 footprint. Its location and replacement classes are estimated.
-"""
+"""Reconstruct land cover for a configurable historical year. Default: 1990."""
 
 import argparse
 from pathlib import Path
@@ -19,7 +9,9 @@ from scipy.ndimage import convolve, distance_transform_edt
 
 
 WATER, VEGETATION, BARE_LAND, BUILT_UP = 1, 2, 3, 4
-YEAR_BASE, YEAR_LATER, YEAR_TARGET = 2000, 2023, 1990
+DEFAULT_EARLIER_YEAR, DEFAULT_LATER_YEAR = 2000, 2023
+DEFAULT_PAST_YEAR = 1990
+PAST_METHOD = "Compact built-up footprint reconstruction"
 
 
 def read_classes(dataset):
@@ -33,64 +25,105 @@ def read_classes(dataset):
     return values, valid
 
 
-def check_grid(base, later):
-    base_grid = (base.RasterXSize, base.RasterYSize, base.GetGeoTransform(can_return_null=True))
-    later_grid = (later.RasterXSize, later.RasterYSize, later.GetGeoTransform(can_return_null=True))
-    base_crs, later_crs = base.GetSpatialRef(), later.GetSpatialRef()
-    if (base_grid[2] is None or base_grid != later_grid or base_crs is None
-            or later_crs is None or not base_crs.IsSame(later_crs)):
+def check_grid(earlier, later):
+    def grid(dataset):
+        return dataset.RasterXSize, dataset.RasterYSize, dataset.GetGeoTransform(can_return_null=True)
+
+    earlier_grid, later_grid = grid(earlier), grid(later)
+    earlier_crs, later_crs = earlier.GetSpatialRef(), later.GetSpatialRef()
+    if (earlier_grid[2] is None or earlier_grid != later_grid or earlier_crs is None
+            or later_crs is None or not earlier_crs.IsSame(later_crs)):
         raise ValueError("The rasters must share a CRS, extent, origin and pixel grid. "
-                         "Align the 2023 raster to 2000 using nearest-neighbor resampling.")
+                         "Align them using nearest-neighbor resampling.")
 
 
-def target_pixel_count(count_2000, count_2023, retention):
-    if count_2000 == 0:
-        raise ValueError("The common valid footprint contains no built-up pixels in 2000.")
-    if retention is not None:
-        estimate = count_2000 * retention / 100
-    else:
-        if count_2023 <= count_2000:
-            raise ValueError("The 2000–2023 counts show no net increase. "
-                             "Supply --retain-percent to test a 1990 scenario.")
-        years_back = YEAR_BASE - YEAR_TARGET
-        observed_years = YEAR_LATER - YEAR_BASE
-        estimate = count_2000 * (count_2000 / count_2023) ** (years_back / observed_years)
-    return min(count_2000 - 1, round(estimate))
+def read_aligned_pair(earlier_path, later_path):
+    earlier = gdal.Open(str(earlier_path))
+    later = gdal.Open(str(later_path))
+    if earlier is None or later is None:
+        raise ValueError("Could not open both input rasters. Select local GeoTIFFs.")
+    check_grid(earlier, later)
+    earlier_values, earlier_valid = read_classes(earlier)
+    later_values, later_valid = read_classes(later)
+    common = earlier_valid & later_valid
+    if not common.any():
+        raise ValueError("The input rasters have no valid pixels in common.")
+    return (earlier, np.where(common, earlier_values, 0).astype(np.uint8),
+            np.where(common, later_values, 0).astype(np.uint8))
 
 
-def reconstruct(base, valid, keep_count):
-    result = np.where(valid, base, 0).astype(np.uint8)
+def validate_years(earlier_year, later_year, target_year):
+    if not all(1 <= year <= 9999 for year in (earlier_year, later_year, target_year)):
+        raise ValueError("Enter years between 1 and 9999.")
+    if earlier_year >= later_year:
+        raise ValueError("The earlier input year must be before the later input year.")
+
+
+def count_built_up(values):
+    return np.count_nonzero(values == BUILT_UP)
+
+
+def reconstruct(anchor, keep_count, other=None):
+    result = anchor.copy()
     built_up = result == BUILT_UP
     built_indices = np.flatnonzero(built_up)
+    if keep_count == built_indices.size:
+        return result
+
     kernel = np.ones((3, 3), dtype=np.uint8)
     kernel[1, 1] = 0
-    neighbor_counts = convolve(built_up.astype(np.uint8), kernel, mode="constant", cval=0)
-
-    # Keep denser built-up pixels first. Seeded tie-breaking makes output reproducible.
+    neighbors = convolve(built_up.astype(np.uint8), kernel, mode="constant", cval=0)
+    density = neighbors.ravel()[built_indices].astype(np.int16)
+    # During interpolation prefer pixels observed as built-up in both maps.
+    priority = np.zeros(built_indices.size, dtype=np.int8)
+    if other is not None:
+        priority[other.ravel()[built_indices] == BUILT_UP] = 1
     rng = np.random.default_rng(42)
-    density = neighbor_counts.ravel()[built_indices].astype(np.int16)
-    retain_order = np.lexsort((rng.random(built_indices.size), -density))
-    remove = built_indices[retain_order[keep_count:]]
+    order = np.lexsort((rng.random(built_indices.size), -density, -priority))
+    remove = built_indices[order[keep_count:]]
 
-    # Copy the class of the nearest eligible 2000 pixel to each removed pixel.
     donors = (result == VEGETATION) | (result == BARE_LAND)
     if not donors.any():
-        raise ValueError("The common valid footprint has no vegetation or bare-land "
-                         "pixels to use when replacing removed built-up pixels.")
+        raise ValueError("The anchor raster has no valid vegetation or bare land "
+                         "to use when replacing removed built-up pixels.")
     nearest = distance_transform_edt(~donors, return_distances=False, return_indices=True)
     rows, cols = np.unravel_index(remove, result.shape)
     result[rows, cols] = result[nearest[0, rows, cols], nearest[1, rows, cols]]
     return result
 
 
-def print_counts(base, counts):
-    crs = base.GetSpatialRef()
-    transform = base.GetGeoTransform()
-    pixel_area = abs(transform[1] * transform[5] - transform[2] * transform[4])
-    square_km = pixel_area * crs.GetLinearUnits() ** 2 / 1_000_000 if crs.IsProjected() else None
-    for label, count in counts:
-        area = f" ({count * square_km:,.4f} km² on the projected grid)" if square_km else ""
-        print(f"{label}: {count:,} built-up pixels{area}")
+def historical_prediction(earlier, later, earlier_year, later_year, target_year, retain_percent=None):
+    validate_years(earlier_year, later_year, target_year)
+    if target_year > later_year:
+        raise ValueError("Use Future Prediction for a target after the later input year.")
+    if retain_percent is not None:
+        if not 0 <= retain_percent < 100:
+            raise ValueError("Retention must be at least 0% and less than 100%.")
+        if target_year >= earlier_year:
+            raise ValueError("Retention applies only to a target before the earlier input year.")
+    if target_year == earlier_year:
+        return earlier.copy()
+    if target_year == later_year:
+        return later.copy()
+
+    earlier_count, later_count = count_built_up(earlier), count_built_up(later)
+    if target_year < earlier_year:
+        if earlier_count == 0:
+            return earlier.copy()
+        if retain_percent is not None:
+            estimate = earlier_count * retain_percent / 100
+        else:
+            if later_count <= earlier_count:
+                raise ValueError("The observed maps show no net built-up increase. "
+                                 "Set a built-up retention percentage for the historical scenario.")
+            relative_years = (earlier_year - target_year) / (later_year - earlier_year)
+            estimate = earlier_count * (earlier_count / later_count) ** relative_years
+        return reconstruct(earlier, min(earlier_count - 1, round(estimate)))
+
+    fraction = (target_year - earlier_year) / (later_year - earlier_year)
+    estimate = round(earlier_count + (later_count - earlier_count) * fraction)
+    anchor, other = (earlier, later) if earlier_count > later_count else (later, earlier)
+    return reconstruct(anchor, estimate, other)
 
 
 def write_geotiff(path, template, values, year, method):
@@ -105,56 +138,66 @@ def write_geotiff(path, template, values, year, method):
     output.SetMetadataItem("MODEL_YEAR", str(year))
     output.SetMetadataItem("MODEL_METHOD", method)
     band = output.GetRasterBand(1)
-    band.SetDescription(f"Estimated {year} land cover")
+    band.SetDescription(f"{year} land cover")
     band.SetNoDataValue(0)
     if band.WriteArray(values) != gdal.CE_None:
         raise RuntimeError(f"Could not write land-cover values to {path}")
-    band.FlushCache()
     band = None
     output.FlushCache()
-    output = None
+
+
+def prediction_parser(description, default_target):
+    parser = argparse.ArgumentParser(description=description)
+    parser.add_argument("earlier_raster", type=Path, help="Aligned earlier land-cover GeoTIFF.")
+    parser.add_argument("later_raster", type=Path, help="Aligned later land-cover GeoTIFF.")
+    parser.add_argument("--earlier-year", type=int, default=DEFAULT_EARLIER_YEAR)
+    parser.add_argument("--later-year", type=int, default=DEFAULT_LATER_YEAR)
+    parser.add_argument("--target-year", type=int, default=default_target)
+    parser.add_argument("--output", type=Path, help="Default: Predicted_Landcover_<target-year>.tif.")
+    return parser
+
+
+def cli_output(parser, args):
+    output = args.output or Path(f"Predicted_Landcover_{args.target_year}.tif")
+    if output.suffix.lower() not in {".tif", ".tiff"}:
+        parser.error("Choose a GeoTIFF output ending in .tif or .tiff.")
+    if output.exists() or output.resolve() in (args.earlier_raster.resolve(), args.later_raster.resolve()):
+        parser.error("The output must have a new path. Choose a different --output.")
+    return output
+
+
+def print_counts(template, maps):
+    crs = template.GetSpatialRef()
+    affine = template.GetGeoTransform()
+    pixel_area = abs(affine[1] * affine[5] - affine[2] * affine[4])
+    square_km = pixel_area * crs.GetLinearUnits() ** 2 / 1_000_000 if crs.IsProjected() else None
+    for label, values in maps:
+        count = count_built_up(values)
+        area = f" ({count * square_km:,.4f} km² on the projected grid)" if square_km else ""
+        print(f"{label}: {count:,} built-up pixels{area}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("landcover_2000", type=Path)
-    parser.add_argument("landcover_2023", type=Path)
-    parser.add_argument("--output", type=Path, default=Path("Predicted_Landcover_1990.tif"))
-    parser.add_argument("--retain-percent", type=float, metavar="PERCENT",
-                        help="Use a chosen percentage of 2000 built-up pixels instead of the fitted trend.")
+    parser = prediction_parser(__doc__, DEFAULT_PAST_YEAR)
+    parser.add_argument("--retain-percent", type=float,
+                        help="Before the earlier input year only: percentage of its built-up pixels to retain.")
     args = parser.parse_args()
-    if args.retain_percent is not None and not 0 <= args.retain_percent < 100:
-        parser.error("--retain-percent must be at least 0 and less than 100.")
-    if args.output.exists() or args.output.resolve() in (
-        args.landcover_2000.resolve(), args.landcover_2023.resolve()
-    ):
-        parser.error("The output path must be new. Choose a different --output path.")
-
+    output = cli_output(parser, args)
     gdal.UseExceptions()
     try:
-        base = gdal.Open(str(args.landcover_2000))
-        later = gdal.Open(str(args.landcover_2023))
-        check_grid(base, later)
-        base_classes, valid_base = read_classes(base)
-        later_classes, valid_later = read_classes(later)
-        valid = valid_base & valid_later
-        count_2000 = np.count_nonzero((base_classes == BUILT_UP) & valid)
-        count_2023 = np.count_nonzero((later_classes == BUILT_UP) & valid)
-        count_1990 = target_pixel_count(count_2000, count_2023, args.retain_percent)
-        predicted = reconstruct(base_classes, valid, count_1990)
-
-        write_geotiff(args.output, base, predicted, YEAR_TARGET,
-                      "Compact built-up footprint reconstruction")
+        template, earlier, later = read_aligned_pair(args.earlier_raster, args.later_raster)
+        prediction = historical_prediction(
+            earlier, later, args.earlier_year, args.later_year, args.target_year, args.retain_percent,
+        )
+        observed = args.target_year in (args.earlier_year, args.later_year)
+        write_geotiff(output, template, prediction, args.target_year,
+                      "Input observation on common raster footprint" if observed else PAST_METHOD)
     except (RuntimeError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")
-
-    print_counts(base, [
-        ("1990 estimated", count_1990),
-        ("2000 observed", count_2000),
-        ("2023 observed", count_2023),
-        ("2000 built-up removed for the 1990 estimate", count_2000 - count_1990),
-    ])
-    print(f"Output: {args.output.resolve()}")
+    print_counts(template, [(f"{args.earlier_year} observed", earlier),
+                            (f"{args.later_year} observed", later),
+                            (f"{args.target_year} {'observed' if observed else 'estimated'}", prediction)])
+    print(f"Output: {output.resolve()}")
 
 
 if __name__ == "__main__":
