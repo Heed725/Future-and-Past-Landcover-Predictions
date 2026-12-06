@@ -93,6 +93,28 @@ def print_counts(base, counts):
         print(f"{label}: {count:,} built-up pixels{area}")
 
 
+def write_geotiff(path, template, values, year, method):
+    output = gdal.GetDriverByName("GTiff").Create(
+        str(path), template.RasterXSize, template.RasterYSize, 1, gdal.GDT_Byte,
+        options=["COMPRESS=LZW", "TILED=YES"],
+    )
+    if output is None:
+        raise RuntimeError(f"Could not create GeoTIFF: {path}")
+    output.SetGeoTransform(template.GetGeoTransform())
+    output.SetProjection(template.GetProjection())
+    output.SetMetadataItem("MODEL_YEAR", str(year))
+    output.SetMetadataItem("MODEL_METHOD", method)
+    band = output.GetRasterBand(1)
+    band.SetDescription(f"Estimated {year} land cover")
+    band.SetNoDataValue(0)
+    if band.WriteArray(values) != gdal.CE_None:
+        raise RuntimeError(f"Could not write land-cover values to {path}")
+    band.FlushCache()
+    band = None
+    output.FlushCache()
+    output = None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("landcover_2000", type=Path)
@@ -121,21 +143,8 @@ def main():
         count_1990 = target_pixel_count(count_2000, count_2023, args.retain_percent)
         predicted = reconstruct(base_classes, valid, count_1990)
 
-        output = gdal.GetDriverByName("GTiff").Create(
-            str(args.output), base.RasterXSize, base.RasterYSize, 1, gdal.GDT_Byte,
-            options=["COMPRESS=LZW", "TILED=YES"],
-        )
-        output.SetGeoTransform(base.GetGeoTransform())
-        output.SetProjection(base.GetProjection())
-        output.SetMetadataItem("MODEL_YEAR", str(YEAR_TARGET))
-        output.SetMetadataItem("MODEL_METHOD", "Compact built-up footprint reconstruction")
-        band = output.GetRasterBand(1)
-        band.SetDescription("Estimated 1990 land cover")
-        band.SetNoDataValue(0)
-        band.WriteArray(predicted)
-        output.FlushCache()
-        band = None
-        output = None
+        write_geotiff(args.output, base, predicted, YEAR_TARGET,
+                      "Compact built-up footprint reconstruction")
     except (RuntimeError, ValueError) as error:
         parser.exit(1, f"Error: {error}\n")
 

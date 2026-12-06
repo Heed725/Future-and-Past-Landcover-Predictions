@@ -21,7 +21,6 @@ Date: 2026
 """
 
 import numpy as np
-import rasterio
 from copy import deepcopy
 from scipy.ndimage import convolve
 
@@ -32,6 +31,8 @@ from scipy.ndimage import convolve
 
 def read_raster(file):
     """Read a raster file and return its array and metadata."""
+    import rasterio
+
     with rasterio.open(file) as src:
         array = src.read(1).astype(np.int32)
         metadata = src.meta
@@ -68,6 +69,15 @@ class LandCover:
         self.arr_lc2, self.meta_lc2 = read_raster(file2)  # e.g. year 2023
         self.check_consistency()
 
+    @classmethod
+    def from_arrays(cls, initial, latest):
+        """Use arrays already aligned and masked by the caller."""
+        land_cover = cls.__new__(cls)
+        land_cover.arr_lc1 = initial
+        land_cover.arr_lc2 = latest
+        land_cover.check_consistency()
+        return land_cover
+
     def check_consistency(self):
         """Ensure both rasters are compatible."""
         print("Validating input rasters...")
@@ -75,14 +85,12 @@ class LandCover:
             raise ValueError("Input raster sizes do not match.")
         print("  ? Raster sizes match.")
 
-        classes1 = set(np.unique(self.arr_lc1))
-        classes2 = set(np.unique(self.arr_lc2))
-        if classes1 != classes2:
-            raise ValueError(f"Class mismatch: {classes1} vs {classes2}")
-        print(f"  ? Raster classes match: {sorted(classes1)}")
+        classes = set(np.unique(self.arr_lc1)) | set(np.unique(self.arr_lc2))
+        if classes - {0, 1, 2, 3, 4}:
+            raise ValueError("Expected classes 1 to 4 and 0 for NoData.")
 
         self.rows, self.cols = self.arr_lc1.shape
-        self.num_classes = int(np.max(self.arr_lc1))
+        self.num_classes = 4
 
     def compute_transition_matrix(self):
         """
@@ -90,7 +98,7 @@ class LandCover:
         Returns:
             matrix: raw pixel counts
             norm_matrix: row-normalized probabilities (how likely each class
-                         transitions to each other class per year, annualized)
+                         transitions to each class over the interval between the input maps)
         """
         print("Computing transition matrix...")
         classes = self.num_classes
@@ -122,8 +130,9 @@ class LandCover:
 # ---------------------------------------------
 
 class CellularAutomata:
-    def __init__(self, land_cover):
+    def __init__(self, land_cover, rng=None):
         self.land_cover = land_cover
+        self.rng = np.random if rng is None else rng
         self.kernel_size = 3
         self.transition_matrix = None
         self.norm_matrix = None
@@ -150,7 +159,7 @@ class CellularAutomata:
         self._evaluate(simulated_2023, self.land_cover.arr_lc2, label="Calibration (2000?2023)")
         print("Calibration complete.\n")
 
-    def _run_simulation(self, start_array, years):
+    def _run_simulation(self, start_array, years, on_step=None):
         """
         Core simulation loop.
 
@@ -182,7 +191,7 @@ class CellularAutomata:
                 spatial_prob = neighbor_ratio * p_to_builtup
 
                 # Random draw � stochastic CA
-                random_draw = np.random.random(current.shape)
+                random_draw = self.rng.random(current.shape)
                 convert_to_builtup = class_mask & (random_draw < spatial_prob)
                 new_state[convert_to_builtup] = 4
 
@@ -193,29 +202,36 @@ class CellularAutomata:
                             continue
                         p_revert = self.norm_matrix[3, to_class - 1]
                         revert_mask = (current == 4) & ~water_mask
-                        revert_draw = np.random.random(current.shape)
+                        revert_draw = self.rng.random(current.shape)
                         revert = revert_mask & (revert_draw < p_revert * 0.1)  # dampened
                         new_state[revert] = to_class
 
             current = new_state
-            print(f"  Year {year}/{years} simulated.", end="\r")
+            if on_step is None:
+                print(f"  Year {year}/{years} simulated.", end="\r")
+            else:
+                on_step(year, years)
 
         print()
         return current
 
+    def forecast(self, projection_years=4, on_step=None):
+        """Estimate a future map, starting at the latest observed raster."""
+        if self.norm_matrix is None:
+            _, self.norm_matrix = self.land_cover.compute_transition_matrix()
+        return self._run_simulation(
+            start_array=self.land_cover.arr_lc2,
+            years=projection_years,
+            on_step=on_step,
+        )
+
     def predict(self, projection_years=4):
-        """
-        Run forward projection from lc2 (e.g., 2023) into the future.
-        Default: 4 years ? 2027.
-        """
+        """Run and report the forward projection for the command-line script."""
         if self.norm_matrix is None:
             raise RuntimeError("Run calibrate() before predict().")
 
         print(f"\n--- Prediction Phase: {projection_years} years forward ---")
-        self.predicted = self._run_simulation(
-            start_array=deepcopy(self.land_cover.arr_lc2),  # FIX: start from 2023, not 2000
-            years=projection_years
-        )
+        self.predicted = self.forecast(projection_years)
         self._evaluate(self.predicted, self.land_cover.arr_lc2, label="Predicted vs 2023 baseline")
         print("Prediction complete.\n")
 
@@ -245,6 +261,8 @@ class CellularAutomata:
         """Write predicted raster to GeoTIFF preserving original georeferencing."""
         if self.predicted is None:
             raise RuntimeError("No prediction to export. Run predict() first.")
+
+        import rasterio
 
         meta = self.land_cover.meta_lc2.copy()  # FIX: use lc2 metadata (2023 is the base)
         meta.update({
